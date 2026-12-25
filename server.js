@@ -35,6 +35,8 @@ module.exports = {
     .filter((x) => x.m && /^https?:\/\//i.test(x.url))
     .map((x) => ({ n: +x.m[1], url: x.url, name: env(`FEED_NAME_${x.m[1]}`, '').trim() || (x.m[1] === '2' && !process.env.FEED_URL_2 ? 'Come-for' : `Фабрика ${x.m[1]}`) }))
     .sort((a, b) => a.n - b.n),
+  // Магазин закритий від пошуковиків, щоб не конкурувати з основним сайтом 101matras.ua. SEO_INDEX=1 — відкрити
+  seoIndex: env('SEO_INDEX', '0') === '1',
   // Як часто оновлювати каталог, хвилин
   feedRefreshMin: +env('FEED_REFRESH_MIN', 180),
   // Публічна адреса магазину (потрібна для повернення з оплати). Якщо не задана — визначається автоматично.
@@ -772,6 +774,7 @@ const np = __req('novaposhta');
 const app = express();
 app.set('trust proxy', true);
 app.disable('x-powered-by');
+if (!S.seoIndex) app.use((req, res, next) => { res.set('X-Robots-Tag', 'noindex'); next(); });
 app.use(compression());
 app.use(express.json({ limit: '200kb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
@@ -877,7 +880,7 @@ app.get('/api/config', (req, res) => {
 });
 
 // Службова перевірка: версія файлу і НАЗВИ змінних, які бачить сервер (без значень)
-const VERSION = '2026-12-25-feeds';
+const VERSION = '2026-12-25-noindex';
 app.get('/api/diag', (req, res) => {
   const skip = /^(PATH|HOME|HOSTNAME|PWD|SHLVL|TERM|LANG|_|NODE_|NPM_|YARN_|npm_|NIXPACKS|RAILPACK|RAILWAY_|HOST$|PORT$|OLDPWD|LD_|SSL_|CA_|MISE|BUN_)/;
   res.json({
@@ -1515,6 +1518,7 @@ function renderIndex(req, meta) {
   return INDEX
     .replace(/<title>[^<]*<\/title>/, `<title>${escAttr(m.title)}</title>`)
     .replace('<!--META-->', [
+      S.seoIndex ? '' : '<meta name="robots" content="noindex">',
       `<meta name="description" content="${escAttr(m.description)}">`,
       `<meta property="og:title" content="${escAttr(m.title)}">`,
       `<meta property="og:description" content="${escAttr(m.description)}">`,
@@ -1540,11 +1544,13 @@ app.get('/c/:type', (req, res) => {
 });
 
 app.get('/sitemap.xml', (req, res) => {
+  if (!S.seoIndex) return res.status(404).type('text').send('');
   const base = baseUrl(req);
   const urls = [base + '/', base + '/pidbir', base + '/pidbir-topera', ...Object.keys(TYPE_NAMES).map((t) => `${base}/c/${t}`), ...(catalog ? catalog.products.map((p) => `${base}/p/${p.id}`) : [])];
   res.type('xml').send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.map((u) => `<url><loc>${u}</loc></url>`).join('')}</urlset>`);
 });
-app.get('/robots.txt', (req, res) => res.type('text').send(`User-agent: *\nDisallow: /api/\nDisallow: /admin\nDisallow: /cart\nDisallow: /checkout\nSitemap: ${baseUrl(req)}/sitemap.xml\n`));
+// Сторінки навмисно НЕ забороняємо в robots.txt: інакше Google не зайде і не побачить noindex
+app.get('/robots.txt', (req, res) => res.type('text').send(!S.seoIndex ? 'User-agent: *\nDisallow: /api/\nDisallow: /admin\n' : `User-agent: *\nDisallow: /api/\nDisallow: /admin\nDisallow: /cart\nDisallow: /checkout\nSitemap: ${baseUrl(req)}/sitemap.xml\n`));
 
 app.get('/pidbir', (req, res) => res.type('html').send(renderIndex(req, { title: `Підбір матраца за 1 хвилину | ${S.shopName}`, description: 'Дайте відповідь на 7 простих питань — покажемо матраци, що підходять під вашу вагу, позу сну, розмір ліжка і бюджет.' })));
 app.get('/pidbir-topera', (req, res) => res.type('html').send(renderIndex(req, { title: `Підбір топера за розміром | ${S.shopName}`, description: 'Вкажіть розмір дивана або матраца — покажемо три топери: економ, оптимальний і преміум.' })));
