@@ -28,6 +28,13 @@ module.exports = {
   port: +env('PORT', 3000),
   // Адреса вигрузки Хорошопа (YML/XML)
   feedUrl: env('FEED_URL', 'https://101matras.ua/content/export/bf5ada79a4036e96ecc39bc3173ff7a2.xml'),
+  // Додаткові вигрузки інших фабрик: змінні FEED_URL_2, FEED_URL_3, … (назва для /admin — FEED_NAME_2, …)
+  // Вигрузка 2 (Come-for та інші) вписана тут; змінна FEED_URL_2 її замінює, FEED_URL_2=off — вимикає
+  extraFeeds: Object.entries({ FEED_URL_2: 'https://101matras.ua/content/export/e31c2a8e8bc3d2d2a0d043b786c15d6a.xml', ...process.env })
+    .map(([k, v]) => ({ m: k.trim().match(/^FEED_URL_?(\d+)$/i), url: String(v || '').trim().replace(/^["']|["']$/g, '') }))
+    .filter((x) => x.m && /^https?:\/\//i.test(x.url))
+    .map((x) => ({ n: +x.m[1], url: x.url, name: env(`FEED_NAME_${x.m[1]}`, '').trim() || (x.m[1] === '2' && !process.env.FEED_URL_2 ? 'Come-for' : `Фабрика ${x.m[1]}`) }))
+    .sort((a, b) => a.n - b.n),
   // Як часто оновлювати каталог, хвилин
   feedRefreshMin: +env('FEED_REFRESH_MIN', 180),
   // Публічна адреса магазину (потрібна для повернення з оплати). Якщо не задана — визначається автоматично.
@@ -84,6 +91,7 @@ return module.exports; })();
 // ===== feed.js =====
 __m['feed'] = (function () { const module = { exports: {} }; const exports = module.exports;
 // Розбір XML-вигрузки Хорошопа (YML) у каталог магазину.
+const crypto = require('crypto');
 // Кожен <offer> — це окремий розмір; offer-и з однаковим group_id — одна модель.
 
 const TYPE_NAMES = {
@@ -226,8 +234,14 @@ function num(v) {
   return Number.isFinite(n) ? Math.round(n) : 0;
 }
 
-function parseFeed(xml) {
+// prefix — для додаткових вигрузок: додаємо до id, щоб товари різних фабрик не плуталися між собою.
+// Такі вигрузки бувають без group_id, артикула чи розміру в назві — тут це враховуємо.
+function parseFeed(xml, prefix = '') {
   const offers = [];
+  const catNames = {};
+  if (prefix) {
+    for (const c of xml.matchAll(/<category\b([^>]*)>([\s\S]*?)<\/category>/g)) catNames[attrs(c[1]).id] = decodeEntities(c[2]).trim();
+  }
   const re = /<offer\b([^>]*)>([\s\S]*?)<\/offer>/g;
   let m;
   while ((m = re.exec(xml))) {
@@ -248,6 +262,26 @@ function parseFeed(xml) {
       description: tagText(body, 'description'),
       warranty: (body.match(/<param[^>]*name="Гарантия"[^>]*>([^<]*)<\/param>/) || [])[1] || '',
     });
+    if (prefix) {
+      const o = offers[offers.length - 1];
+      const rawId = o.id;
+      o.available = at.available !== 'false';
+      o.name = tagText(body, 'name_ua').replace(/\s+/g, ' ').trim() || o.name;
+      o.description = tagText(body, 'description_ua') || o.description;
+      o.sku = o.sku || tagText(body, 'article') || rawId;
+      if (!SIZE_RE.test(o.name)) {
+        const ps = [...body.matchAll(/<param\b[^>]*name="([^"]*)"[^>]*>([\s\S]*?)<\/param>/g)];
+        const sz = ps.find((x) => /розмір|размер/i.test(x[1]) && SIZE_RE.test(x[2]));
+        if (sz) { const z = sz[2].match(SIZE_RE); o.name += ` ${z[1]}×${z[2]}`; }
+      }
+      // категорії в іншої фабрики мають свої номери — орієнтуємось на назву категорії
+      o.catName = catNames[o.categoryId] || '';
+      // (вигрузки з нашого ж Хорошопа мають ті самі номери — їх лишаємо)
+      if (!/^https?:\/\/(www\.)?101matras\.ua\//.test(o.url)) o.categoryId = '';
+      o.id = rawId && prefix + rawId;
+      o.group = prefix + (at.group_id
+        || crypto.createHash('sha1').update(`${o.vendor}|${cleanName(o.name, o.name.match(SIZE_RE))}`.toLowerCase()).digest('hex').slice(0, 12));
+    }
   }
 
   const groups = new Map();
@@ -266,7 +300,8 @@ function parseFeed(xml) {
   for (const [gid, list] of groups) {
     const first = list[0];
     const desc = list.find((o) => o.description)?.description || '';
-    const type = detectType(first.name, first.categoryId);
+    let type = detectType(first.name, first.categoryId);
+    if (type === 'other' && first.catName) type = detectType(first.catName, '');
     const sm = first.name.match(SIZE_RE);
     const name = cleanName(first.name, sm);
     const groupPics = first.pictures;
@@ -353,7 +388,33 @@ function parseFeed(xml) {
   };
 }
 
-module.exports = { parseFeed, sanitizeHtml, extractAttrs, TYPE_NAMES };
+// Обʼєднати кілька каталогів. Якщо артикул уже є в попередній вигрузці — другий раз його не показуємо.
+function mergeCatalogs(list) {
+  if (list.length === 1) return list[0];
+  const out = { badSizes: [], products: [], descriptions: {}, variantIndex: {}, categories: [], duplicates: 0, stats: { offers: 0, models: 0, variants: 0, skippedCustom: 0 } };
+  const seen = new Set();
+  for (const c of list) {
+    const own = [];
+    out.badSizes.push(...c.badSizes);
+    out.stats.offers += c.stats.offers;
+    out.stats.skippedCustom += c.stats.skippedCustom;
+    for (const p of c.products) {
+      const dup = p.variants.some((v) => v.sku && seen.has(v.sku));
+      if (dup) { out.duplicates++; continue; }
+      out.products.push(p);
+      out.descriptions[p.id] = c.descriptions[p.id];
+      for (const v of p.variants) { out.variantIndex[v.id] = c.variantIndex[v.id]; if (v.sku) own.push(v.sku); }
+    }
+    own.forEach((x) => seen.add(x));
+  }
+  out.products.sort((a, b) => TYPE_ORDER.indexOf(a.type) - TYPE_ORDER.indexOf(b.type) || (b.inStock - a.inStock) || b.disc - a.disc);
+  out.categories = TYPE_ORDER.map((id) => ({ id, name: TYPE_NAMES[id], count: out.products.filter((p) => p.type === id).length })).filter((c) => c.count);
+  out.stats.models = out.products.length;
+  out.stats.variants = Object.keys(out.variantIndex).length;
+  return out;
+}
+
+module.exports = { parseFeed, mergeCatalogs, sanitizeHtml, extractAttrs, TYPE_NAMES };
 
 return module.exports; })();
 
@@ -702,7 +763,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const S = __req('settings');
-const { parseFeed, TYPE_NAMES } = __req('feed');
+const { parseFeed, mergeCatalogs, TYPE_NAMES } = __req('feed');
 const keycrm = __req('keycrm');
 const mono = __req('monobank');
 const parts = __req('monoparts');
@@ -717,16 +778,35 @@ app.use(express.json({ limit: '200kb', verify: (req, res, buf) => { req.rawBody 
 // ===================================================================
 // Каталог: завантаження й періодичне оновлення
 // ===================================================================
-const CACHE_FILE = path.join(os.tmpdir(), '101matras-catalog-cache.xml');
+// Перша вигрузка — основна (Хорошоп), далі — додаткові фабрики. Кожна живе окремо:
+// якщо одна не відкрилась, решта оновлюються, а в неї лишаються останні вдалі товари.
+const FEEDS = [
+  { n: 1, name: 'Хорошоп', url: S.feedUrl, file: process.env.FEED_FILE, prefix: '' },
+  ...S.extraFeeds.filter((f) => f.n !== 1).map((f) => ({ ...f, prefix: `f${f.n}-` })),
+].map((f) => ({ ...f, cache: path.join(os.tmpdir(), `101matras-catalog-cache${f.n > 1 ? '-' + crypto.createHash('sha1').update(f.url).digest('hex').slice(0, 10) : ''}.xml`), parsed: null, updatedAt: null, error: null }));
 let catalog = null; // {products, descriptions, variantIndex, categories, stats}
 let catalogInfo = { updatedAt: null, lastError: null, source: null };
 let catalogJson = null; // готова відповідь для /api/catalog
 
-function applyFeed(xml, source) {
-  const c = parseFeed(xml);
+const imgHosts = new Set(); // сайти, з яких беремо фото: лише ті, що є у вигрузках
+
+function setFeed(f, xml, source) {
+  const c = parseFeed(xml, f.prefix);
   if (!c.products.length) throw new Error('У вигрузці не знайдено жодного товару');
+  f.parsed = c;
+  if (source !== 'cache') { f.updatedAt = new Date().toISOString(); f.error = null; }
+  console.log(`[feed] ${f.name} (${source}): моделей ${c.stats.models}, розмірів ${c.stats.variants} (пропущено «під замовлення м²»: ${c.stats.skippedCustom})`);
+}
+
+function rebuildCatalog() {
+  const ready = FEEDS.filter((f) => f.parsed);
+  if (!ready.length) return;
+  const c = mergeCatalogs(ready.map((f) => f.parsed));
+  for (const p of c.products) {
+    for (const u of [...p.pics, ...p.variants.flatMap((v) => v.pics || [])]) { try { imgHosts.add(new URL(u).hostname); } catch {} }
+  }
   catalog = c;
-  catalogInfo = { updatedAt: new Date().toISOString(), lastError: null, source };
+  catalogInfo = { updatedAt: new Date().toISOString(), lastError: null };
   const brands = [...new Set(c.products.map((p) => p.brand).filter(Boolean))].sort((a, b) => a.localeCompare(b));
   catalogJson = JSON.stringify({
     updatedAt: catalogInfo.updatedAt,
@@ -734,39 +814,45 @@ function applyFeed(xml, source) {
     brands,
     products: c.products.map(({ siteUrl, ...p }) => p),
   });
-  console.log(`[feed] ${source}: моделей ${c.stats.models}, розмірів ${c.stats.variants} (пропущено «під замовлення м²»: ${c.stats.skippedCustom})`);
+}
+
+async function fetchFeed(url) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; 101matras-shop/1.0)' },
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!res.ok) throw new Error(`Сервер відповів ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const enc = (buf.subarray(0, 200).toString('latin1').match(/encoding=["']([\w-]+)["']/i) || [])[1] || 'utf-8';
+  return new TextDecoder(enc).decode(buf);
 }
 
 async function loadFeed() {
-  try {
-    let xml;
-    if (process.env.FEED_FILE) {
-      xml = fs.readFileSync(process.env.FEED_FILE, 'utf8');
-    } else {
-      const res = await fetch(S.feedUrl, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; 101matras-shop/1.0)' },
-        signal: AbortSignal.timeout(120000),
-      });
-      if (!res.ok) throw new Error(`Хорошоп відповів ${res.status}`);
-      xml = await res.text();
+  let ok = true;
+  for (const f of FEEDS) {
+    try {
+      const xml = f.file ? fs.readFileSync(f.file, 'utf8') : await fetchFeed(f.url);
+      setFeed(f, xml, f.file ? 'file' : 'url');
+      try { fs.writeFileSync(f.cache, xml); } catch {}
+    } catch (e) {
+      ok = false;
+      f.error = `${new Date().toISOString()} ${e.message}`;
+      console.error(`[feed] ${f.name}: помилка:`, e.message);
+      if (!f.parsed && fs.existsSync(f.cache)) {
+        try { setFeed(f, fs.readFileSync(f.cache, 'utf8'), 'cache'); } catch {}
+      }
     }
-    applyFeed(xml, process.env.FEED_FILE ? 'file' : 'url');
-    try { fs.writeFileSync(CACHE_FILE, xml); } catch {}
-    return true;
-  } catch (e) {
-    catalogInfo.lastError = `${new Date().toISOString()} ${e.message}`;
-    console.error('[feed] помилка:', e.message);
-    if (!catalog && fs.existsSync(CACHE_FILE)) {
-      try { applyFeed(fs.readFileSync(CACHE_FILE, 'utf8'), 'cache'); } catch {}
-    }
-    return false;
+    // основну вигрузку показуємо одразу, не чекаючи решти
+    if (f.parsed) rebuildCatalog();
   }
+  return ok;
 }
 
 async function feedLoop() {
   const ok = await loadFeed();
   // якщо не вдалося — пробуємо знову за 2 хв, інакше — за розкладом
-  setTimeout(feedLoop, ok ? S.feedRefreshMin * 60e3 : 2 * 60e3);
+  // (додаткова фабрика не відповіла — за 15 хв, щоб не навантажувати Хорошоп)
+  setTimeout(feedLoop, (ok ? S.feedRefreshMin : FEEDS[0].error ? 2 : Math.min(15, S.feedRefreshMin)) * 60e3);
 }
 
 const needCatalog = (req, res, next) =>
@@ -791,7 +877,7 @@ app.get('/api/config', (req, res) => {
 });
 
 // Службова перевірка: версія файлу і НАЗВИ змінних, які бачить сервер (без значень)
-const VERSION = '2026-12-18-cards';
+const VERSION = '2026-12-25-feeds';
 app.get('/api/diag', (req, res) => {
   const skip = /^(PATH|HOME|HOSTNAME|PWD|SHLVL|TERM|LANG|_|NODE_|NPM_|YARN_|npm_|NIXPACKS|RAILPACK|RAILWAY_|HOST$|PORT$|OLDPWD|LD_|SSL_|CA_|MISE|BUN_)/;
   res.json({
@@ -802,6 +888,7 @@ app.get('/api/diag', (req, res) => {
     keycrmKeyFound: !!S.keycrmToken,
     partsConfigured: parts.enabled(),
     badSizes: catalog ? catalog.badSizes || [] : [],
+    feeds: FEEDS.map((f) => ({ n: f.n, name: f.name, models: f.parsed ? f.parsed.stats.models : 0, ok: !!f.parsed && !f.error })),
   });
 });
 
@@ -1291,9 +1378,12 @@ app.get('/admin', async (req, res) => {
   const row = (ok, title, text) => `<tr><td>${ok === true ? '✅' : ok === false ? '❌' : '⚪'}</td><td><b>${title}</b></td><td>${text}</td></tr>`;
   const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   const rows = [];
-  rows.push(row(!!catalog, 'Каталог из Хорошопа', catalog
-    ? `Моделей: ${catalog.stats.models}, размеров: ${catalog.stats.variants}. Обновлён: ${catalogInfo.updatedAt}. ${catalogInfo.lastError ? '<br>Последняя ошибка: ' + esc(catalogInfo.lastError) : ''}`
-    : `Ещё не загружен. ${esc(catalogInfo.lastError || '')}`));
+  for (const f of FEEDS) {
+    rows.push(row(f.error ? false : !!f.parsed, `Выгрузка ${f.n}: ${esc(f.name)}`, (f.parsed
+      ? `Моделей: ${f.parsed.stats.models}, размеров: ${f.parsed.stats.variants}. Обновлена: ${f.updatedAt || 'из сохранённой копии'}.`
+      : 'Ещё не загружена.') + (f.error ? '<br>Последняя ошибка: ' + esc(f.error) : '')));
+  }
+  if (catalog && FEEDS.length > 1) rows.push(row(true, 'Всего на сайте', `Моделей: ${catalog.stats.models}. Скрыто повторов (одинаковый артикул): ${catalog.duplicates || 0}`));
 
   if (S.keycrmToken) {
     try {
@@ -1392,7 +1482,7 @@ app.get('/img', async (req, res) => {
   const u = String(req.query.u || '');
   let host = '';
   try { const p = new URL(u); if (p.protocol === 'https:' || p.protocol === 'http:') host = p.hostname; } catch {}
-  if (!IMG_HOSTS.includes(host)) return res.status(400).send('bad url');
+  if (!IMG_HOSTS.includes(host) && !imgHosts.has(host)) return res.status(400).send('bad url');
   const want = parseInt(req.query.w, 10) || 480;
   const w = IMG_WIDTHS.find((x) => x >= want) || IMG_WIDTHS[IMG_WIDTHS.length - 1];
   const key = crypto.createHash('sha1').update(`${w}|${u}`).digest('hex');
